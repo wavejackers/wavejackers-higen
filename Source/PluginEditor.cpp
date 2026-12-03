@@ -32,6 +32,11 @@ HitGenEditor::HitGenEditor (HitGenProcessor& p) : AudioProcessorEditor (p), proc
     addC (playBtn); playBtn.setClickingTogglesState (false);
     playBtn.onClick = [this] { proc.previewPlaying.store (! proc.previewPlaying.load()); playBtn.setToggleState (proc.previewPlaying.load(), dontSendNotification); relabel(); };
     addC (newBtn); newBtn.onClick = [this] { proc.newIdea(); };
+    addC (modesBtn); modesBtn.setClickingTogglesState (false);
+    modes = std::make_unique<ModesPanel> (proc, lnf); content.addChildComponent (*modes);
+    modesBtn.onClick = [this] { showModes (! modes->isVisible()); };
+    modes->onClose = [this] { showModes (false); modesBtn.grabKeyboardFocus(); };
+    modes->onChanged = [this] { modesBtn.setButtonText (modes->summary()); };
     addC (seed); seed.setSliderStyle (Slider::IncDecButtons); seed.setTextBoxStyle (Slider::TextBoxLeft, false, 64, 28); seed.setWantsKeyboardFocus (true);
     sa.push_back (std::make_unique<SA> (A, "seed", seed)); hgui::tagParam (seed, "seed");
 
@@ -259,8 +264,16 @@ void HitGenEditor::setWorkspace (int w)
     ws = jlimit (0, 3, w); refPage->setWorkspace (ws); setTab (3);
 }
 
+void HitGenEditor::showModes (bool on)
+{
+    if (on) { toggleSettings (false); bubble.setVisible (false); }
+    modes->setVisible (on); if (on) modes->toFront (true);
+    modesBtn.setToggleState (on, dontSendNotification);
+}
+
 void HitGenEditor::toggleSettings (bool on)
 {
+    if (on && modes != nullptr && modes->isVisible()) showModes (false);
     settingsOpen = on; settingsPanel.setVisible (on);
     if (on) settingsPanel.toFront (false);
     for (auto* c : std::initializer_list<Component*> { &langLabel, &langBox, &qualityLabel, &qualityBox, &sizeBox, &contrastBtn, &motionBtn, &midiBtn, &loudBtn, &introBtn }) { c->setVisible (on); if (on) c->toFront (false); }
@@ -315,6 +328,12 @@ void HitGenEditor::relabel()
     tagline.setText (T ("tagline"), dontSendNotification); tagline.setJustificationType (just);
     playBtn.setButtonText (proc.previewPlaying.load() ? T ("stop") : T ("play"));
     playBtn.setTooltip (T ("pFollow")); playBtn.setHelpText (T ("pFollow"));
+    if (modes != nullptr)
+    {
+        modes->setLanguage (lang); modesBtn.setButtonText (modes->summary());
+        const String mt = lang == "tr" ? String::fromUTF8 ("Ses kaynaklarını ayrı ayrı açıp kapatın, solo dinleyin (Ctrl+M).") : String ("Turn each sound source on or off, or solo one (Ctrl+M).");
+        modesBtn.setTooltip (mt); modesBtn.setHelpText (mt);
+    }
     newBtn.setButtonText (T ("newIdea")); newBtn.setTooltip (T ("shortcuts"));
     seedLabel.setText (T ("seed"), dontSendNotification); seed.setTitle (T ("seed"));
     langLabel.setText (T ("lang"), dontSendNotification); langBox.setTitle (T ("lang"));
@@ -587,6 +606,7 @@ void HitGenEditor::timerCallback()
     const String bpmText = String (hb > 0 ? roundToInt (hb) : (int) proc.apvts.getRawParameterValue ("bpm")->load()) + " BPM";
     hostLabel.setText ((hostPlay ? T ("pHost") + " " + T ("nowPlaying") + " · " : String()) + bpmText, dontSendNotification);
     if (playBtn.getToggleState() != prev) { playBtn.setToggleState (prev, dontSendNotification); relabel(); }
+    if (const auto ms = modes->summary(); modesBtn.getButtonText() != ms) modesBtn.setButtonText (ms);
     const int si = (int) proc.apvts.getRawParameterValue ("style")->load();
     if (si != shownStyle) { shownStyle = si; refreshStyleList(); applyPalette(); }
     const int vi = (int) proc.apvts.getRawParameterValue ("variation")->load();
@@ -634,6 +654,8 @@ bool HitGenEditor::keyPressed (const KeyPress& k)
     if (k == KeyPress::F1Key) { startGuide(); return true; }
     if (k == KeyPress::escapeKey && bubble.isVisible()) { bubble.setVisible (false); return true; }
     if (k == KeyPress::escapeKey && settingsOpen) { toggleSettings (false); return true; }
+    if (k == KeyPress::escapeKey && modes->isVisible()) { showModes (false); return true; }
+    if (k.getModifiers().isCommandDown() && (k.getKeyCode() == 'M' || k.getKeyCode() == 'm')) { showModes (! modes->isVisible()); return true; }
     return false;
 }
 
@@ -693,7 +715,7 @@ void HitGenEditor::Content::paint (Graphics& g)
     g.setFont (ed.lnf.font (10.5f)); g.setColour (P.mute); g.drawText ("ARTIST SOUND DNA ENGINE", Rectangle<float> (ed.rtl ? kW - 344.0f : bx, 31, 280, 16), jl);
     // çıkış seviyesi: tavan -1 dBFS (0.891); tepe tutma çizgisi ile
     {
-        Rectangle<float> m (556, 24, 120, 4); if (ed.rtl) m = m.withX (kW - 556 - m.getWidth());
+        Rectangle<float> m (668, 24, 80, 4); if (ed.rtl) m = m.withX (kW - 668 - m.getWidth());
         g.setColour (P.line); g.fillRoundedRectangle (m, 2.0f);
         const float lv = jlimit (0.0f, 1.0f, ed.meter / .891f), hv = jlimit (0.0f, 1.0f, ed.meterHold / .891f);
         g.setColour (lv > 0.95f ? P.warning : P.accent); g.fillRoundedRectangle (m.withWidth (jmax (2.0f, m.getWidth() * lv)), 2.0f);
@@ -725,8 +747,8 @@ void HitGenEditor::layoutContent()
     layoutList.clear();
     // başlık (y 0-52): marka solda; çal / BPM / seviye ortada; ön ayar, kaydet, ayarlar, yardım sağda
     place (tagline, { 0, 0, 0, 0 });
-    place (playBtn, { 330, 10, 100, 32 }); place (hostLabel, { 438, 10, 112, 32 });
-    place (presetBtn, { 700, 10, 180, 32 }); place (saveBtn, { 886, 10, 64, 32 }); place (settingsBtn, { 956, 10, 94, 32 }); place (helpBtn, { 1056, 10, 66, 32 });
+    place (playBtn, { 330, 10, 96, 32 }); place (modesBtn, { 432, 10, 110, 32 }); place (hostLabel, { 548, 10, 112, 32 });
+    place (presetBtn, { 756, 10, 124, 32 }); place (saveBtn, { 886, 10, 64, 32 }); place (settingsBtn, { 956, 10, 94, 32 }); place (helpBtn, { 1056, 10, 66, 32 });
     place (orb, { 1126, 2, 48, 48 });
     // gezinme (y 56-90): dört çalışma alanı, ayraç, üç stüdyo sayfası
     {   // gezinme: 11 sekme eşit genişlikte tek satır (hiçbiri başka düğmeye binmez)
@@ -780,6 +802,7 @@ void HitGenEditor::layoutContent()
     toastView.setBounds (0, kH - 56, kW, 56);
     guide.setBounds (0, 0, kW, kH);
     settingsPanel.setBounds (settingsPanelBounds);
+    { const auto mr = Rectangle<int> (330, 50, ModesPanel::kW, ModesPanel::height()); modes->setBounds (rtl ? mr.withX (kW - mr.getRight()) : mr); }
     sizeLabel.setVisible (false);
 }
 

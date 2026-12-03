@@ -2055,6 +2055,132 @@ static void testUiOverlaps (const FailFn& fail)
     std::cout << "ui overlaps: " << total << "\n";
 }
 
+
+// Ses kaynağı modları (bağımsız Açık/Kapalı, solo) ve aranje: bölüm × enstrüman, temiz miks, geçişler, eklenti içinde çalma
+static void testArrange (const juce::File& outDir, const FailFn& fail)
+{
+    auto chk = [&] (bool ok, const juce::String& what) { if (! ok) fail ("arrange: " + what); };
+    const double sr = 48000;
+    auto pP = std::make_unique<HitGenProcessor>(); auto& p = *pP; p.setPlayConfigDetails (0, 2, sr, 512); p.prepareToPlay (sr, 512);
+    setP (p, "style", (float) p.data.styleIndex ("blackcoffee")); p.applyStyleDefaults(); p.regenerateNow(); p.idle();
+    auto peakOf = [&] (int blocks) { juce::AudioBuffer<float> b (2, 512); juce::MidiBuffer m; float pk = 0; for (int i = 0; i < blocks; ++i) { b.clear(); m.clear(); p.processBlock (b, m); pk = juce::jmax (pk, b.getMagnitude (0, 512)); } return pk; };
+    // ---- 1) modlar birbirini değiştirmez
+    for (int s = 0; s < HitGenProcessor::kNumSources; ++s)
+    {
+        bool before[HitGenProcessor::kNumSources]; for (int k = 0; k < HitGenProcessor::kNumSources; ++k) before[k] = p.sourceOn (k);
+        p.setSourceOn (s, ! before[s]);
+        chk (p.sourceOn (s) == ! before[s], "source " + juce::String (s) + " toggles");
+        for (int k = 0; k < HitGenProcessor::kNumSources; ++k) if (k != s) chk (p.sourceOn (k) == before[k], "toggling " + juce::String (s) + " left " + juce::String (k) + " alone");
+        p.setSourceOn (s, before[s]);
+    }
+    p.setSourceOn (HitGenProcessor::srcPattern, true); p.previewPlaying.store (true);
+    const float on = peakOf (120); chk (on > .02f, "pattern audible (" + juce::String (on, 3) + ")");
+    p.soloSource.store (HitGenProcessor::srcLoop); peakOf (4); const float soloOther = peakOf (60);
+    chk (soloOther < 1e-4f, "solo on another source silences the pattern (" + juce::String (soloOther, 5) + ")");
+    chk (p.sourceOn (HitGenProcessor::srcPattern), "solo does not change the pattern mode");
+    p.soloSource.store (-1); p.setSourceOn (HitGenProcessor::srcPattern, false); peakOf (280); const float off = peakOf (60);   // efekt kuyrukları söner, yeni nota çalmaz
+    chk (off < on * .1f, "pattern off stops playing (" + juce::String (off, 5) + ")");
+    p.setSourceOn (HitGenProcessor::srcPattern, true); p.previewPlaying.store (false); peakOf (40);
+    // ---- 2) plan: bölüm × enstrüman
+    p.skSetStructure (0); p.skel.active = true;
+    hg::Coverage cov; auto sk0 = p.skeletonNow (&cov);
+    chk ((int) cov.size() == (int) sk0.secs.size() && ! sk0.secs.empty(), "coverage per section");
+    int drop = -1, intro = -1, brk = -1; for (int i = 0; i < (int) sk0.secs.size(); ++i) { if (drop < 0 && sk0.secs[(size_t) i].kind == "drop") drop = i; if (intro < 0 && sk0.secs[(size_t) i].kind == "intro") intro = i; if (brk < 0 && sk0.secs[(size_t) i].kind == "break") brk = i; }
+    chk (drop >= 0 && intro >= 0 && brk >= 0, "structure has intro, drop, break");
+    chk (cov[(size_t) drop][hg::lKick] > .9f && cov[(size_t) intro][hg::lMelody] < .05f, "auto coverage: drop kick full, intro melody silent");
+    auto count = [] (const hg::Skeleton& k, int sec, int L)
+    {
+        const auto& x = k.secs[(size_t) sec]; int c = 0;
+        for (int t = 0; t < hg::kNumTracks; ++t) for (auto& n : k.song.tracks[(size_t) t]) if (n.s >= x.bar * 16.0 && n.s < (x.bar + x.bars) * 16.0 && hg::inLayer (t, n.n, L)) ++c;
+        return c;
+    };
+    p.skSetLayer (drop, hg::lBass, hg::stOff); p.skSetLayer (intro, hg::lMelody, hg::stOn); p.skSetLayer (brk, hg::lKick, hg::stOn);
+    auto sk1 = p.skeletonNow();
+    chk (count (sk1, drop, hg::lBass) == 0, "bass off in the drop");
+    chk (count (sk1, intro, hg::lMelody) > 0 && count (sk0, intro, hg::lMelody) == 0, "melody on in the intro");
+    chk (count (sk1, brk, hg::lKick) >= sk1.secs[(size_t) brk].bars * 3, "kick on in the breakdown");
+    chk (count (sk1, drop, hg::lDrums) == count (sk0, drop, hg::lDrums) && count (sk1, drop, hg::lMelody) == count (sk0, drop, hg::lMelody), "other layers untouched");
+    {   // bölümü taşıyınca seçim de taşınır (kayıt ve geri yükleme)
+        juce::MemoryBlock mb; p.getStateInformation (mb);
+        HitGenProcessor q; q.setStateInformation (mb.getData(), (int) mb.getSize());
+        chk (q.skel.plan.at (drop, hg::lBass) == hg::stOff && q.skel.plan.at (intro, hg::lMelody) == hg::stOn && q.skel.plan.clean && q.skel.plan.trans, "plan saved and restored");
+    }
+    // ---- 3) temiz miks ve geçişler
+    p.skel.plan.lay.clear();
+    {
+        const auto& S = sk0.song; // varsayılan: temiz miks ve geçişler açık
+        std::set<int> bassBars; for (auto& n : S.tracks[hg::kBass]) bassBars.insert ((int) std::floor (n.s / 16));
+        int low = 0; for (auto& n : S.tracks[hg::kChords]) if (bassBars.count ((int) std::floor (n.s / 16)) && n.n < 52) ++low;
+        chk (low == 0, "no chord notes below E3 while the bass plays (" + juce::String (low) + ")");
+        int over = 0; const auto& B = S.tracks[hg::kBass];
+        for (size_t k = 0; k + 1 < B.size(); ++k) { size_t j = k + 1; while (j < B.size() && B[j].s - B[k].s < 1e-6) ++j; if (j < B.size() && B[k].s + B[k].l > B[j].s + 1e-6) ++over; }
+        chk (over == 0, "bass notes do not overlap (" + juce::String (over) + ")");
+        int rub = 0;
+        for (auto& c : S.tracks[hg::kChords]) for (auto& m : S.tracks[hg::kMelody])
+            if (m.s < c.s + c.l && m.s + m.l > c.s && std::abs (m.n - c.n) <= 2 && std::abs (m.n - c.n) >= 1) { ++rub; break; }
+        p.skel.plan.clean = false; auto raw = p.skeletonNow(); p.skel.plan.clean = true;
+        int rubRaw = 0;
+        for (auto& c : raw.song.tracks[hg::kChords]) for (auto& m : raw.song.tracks[hg::kMelody])
+            if (m.s < c.s + c.l && m.s + m.l > c.s && std::abs (m.n - c.n) <= 2 && std::abs (m.n - c.n) >= 1) { ++rubRaw; break; }
+        chk (rub <= rubRaw, "clean mix does not add rubs (" + juce::String (rub) + " vs " + juce::String (rubRaw) + ")");
+        // drop öncesi boşluk ve vuruş
+        for (int i = 1; i < (int) sk0.secs.size(); ++i)
+        {
+            const auto& x = sk0.secs[(size_t) i]; const auto& pk = sk0.secs[(size_t) i - 1].kind;
+            if (x.kind != "drop" || (pk != "build" && pk != "break")) continue;
+            const double a = x.bar * 16.0; bool kickAt = false, gapKick = false, gapBass = false;
+            for (auto& n : S.tracks[hg::kDrums]) { if (n.n == 36 && std::abs (n.s - a) < 1e-6) kickAt = true; if (n.n == 36 && n.s >= a - 8 && n.s < a) gapKick = true; }
+            for (auto& n : S.tracks[hg::kBass]) if (n.s >= a - 8 && n.s < a) gapBass = true;
+            chk (kickAt && ! gapKick && ! gapBass, "gap and hit before " + x.name);
+        }
+        p.skel.plan.trans = false; auto noT = p.skeletonNow(); p.skel.plan.trans = true;
+        double vOut = 0, vOutRaw = 0; const auto& o = sk0.secs.back();
+        for (auto& n : S.tracks[hg::kDrums]) if (n.s >= (o.bar + o.bars - 4) * 16.0) vOut += n.v;
+        for (auto& n : noT.song.tracks[hg::kDrums]) if (n.s >= (o.bar + o.bars - 4) * 16.0) vOutRaw += n.v;
+        chk (o.kind != "outro" || vOut < vOutRaw, "outro fades down");
+        // MIDI dışa aktarım da planı kullanır
+        chk (p.midiBytes (5).getSize() > 1000, "full song midi");
+    }
+    // ---- 4) eklenti içinde aranjman çalma
+    p.setArrangementPlay (true, sk0.secs[(size_t) drop].bar);
+    const float ap = peakOf (60);
+    chk (ap > .02f, "arrangement plays (" + juce::String (ap, 3) + ")");
+    chk (p.arrangementBar() >= sk0.secs[(size_t) drop].bar && p.arrangementBar() < sk0.secs[(size_t) drop].bar + 4, "starts at the chosen section (bar " + juce::String (p.arrangementBar(), 2) + ")");
+    p.previewPlaying.store (false); p.setArrangementPlay (false); peakOf (20);
+    // ---- 5) arayüz: Proje sekmesi tablosu ve Modlar paneli
+    {
+        std::unique_ptr<HitGenEditor> ed (dynamic_cast<HitGenEditor*> (p.createEditor())); ed->setLanguage ("tr");
+        ed->setTab (5); auto* pj = ed->project(); pj->tick();
+        chk (pj->mixView() && pj->gridView() != nullptr && pj->gridView()->isVisible(), "grid visible by default");
+        pj->cycleCell (drop, hg::lChords); chk (p.skel.plan.at (drop, hg::lChords) == hg::stOn, "click: auto -> on");
+        pj->cycleCell (drop, hg::lChords); chk (p.skel.plan.at (drop, hg::lChords) == hg::stOff, "click: on -> off");
+        chk (pj->cellText (drop, hg::lChords).contains (juce::String::fromUTF8 ("Kapalı")), "accessible cell text (" + pj->cellText (drop, hg::lChords) + ")");
+        pj->gridView()->grabKeyboardFocus(); pj->gridView()->keyPressed (juce::KeyPress (juce::KeyPress::deleteKey));
+        pj->sectionCommand (drop, ProjectPage::cmdRight); chk (p.skel.plan.at (drop + 1, hg::lChords) == hg::stOff && p.skel.plan.at (drop, hg::lChords) == hg::stAuto, "moved section keeps its row");
+        pj->setCell (drop, hg::lMelody, hg::stOff); pj->sectionCommand (drop, ProjectPage::cmdDup); chk (p.skel.plan.at (drop + 1, hg::lMelody) == hg::stOff, "duplicate copies the row");
+        pj->sectionCommand (drop + 1, ProjectPage::cmdDelete); pj->sectionCommand (drop, ProjectPage::cmdRight);
+        pj->setClean (false); chk (! p.skel.plan.clean, "clean off"); pj->setClean (true);
+        pj->playArrangement (true, drop); chk (p.arrangementPlaying() && p.previewPlaying.load(), "play from section"); peakOf (20); pj->tick();
+        auto shot = [&] (const char* nm) { auto img = ed->contentComponent().createComponentSnapshot ({ 0, 0, HitGenEditor::kW, HitGenEditor::kH }, true, 1.0f); auto f = outDir.getChildFile (nm); f.deleteFile(); juce::FileOutputStream os (f); juce::PNGImageFormat png; png.writeImageToStream (img, os); };
+        shot ("arrange-grid.png");
+        int ov = uiOverlapScan (ed->contentComponent(), "arrange grid", fail, 20);
+        pj->playArrangement (false); pj->setMixView (false); ov += uiOverlapScan (ed->contentComponent(), "arrange cues", fail, 20); pj->setMixView (true);
+        chk (ov == 0, "no overlaps");
+        ed->setTab (0); ed->openModes (true); auto& mp = ed->modesPanel();
+        chk (mp.isVisible(), "modes panel opens");
+        const bool loopWas = p.sourceOn (HitGenProcessor::srcLoop);
+        mp.toggle (HitGenProcessor::srcChoir); chk (p.sourceOn (HitGenProcessor::srcLoop) == loopWas, "panel toggle leaves loop alone");
+        mp.toggle (HitGenProcessor::srcChoir);
+        mp.solo (HitGenProcessor::srcPattern); chk (p.soloSource.load() == HitGenProcessor::srcPattern && mp.summary().startsWith ("Solo"), "panel solo");
+        shot ("modes-panel.png");
+        mp.solo (HitGenProcessor::srcPattern); chk (p.soloSource.load() < 0, "solo clears on second press");
+        mp.keyPressed (juce::KeyPress ('2')); chk (p.sourceOn (HitGenProcessor::srcLoop) != loopWas, "key 2 toggles loop"); mp.keyPressed (juce::KeyPress ('2'));
+        mp.keyPressed (juce::KeyPress (juce::KeyPress::escapeKey)); chk (! mp.isVisible(), "Esc closes the panel");
+        p.idle();
+    }
+    std::cout << "arrange: ok\n";
+}
+
 // Metinden ses: tarif çözümleme, otomatik tamamlama, program, ön dinleme, WAV ve Tarif paneli (erişilebilir denetimler)
 static void testPrompt (const juce::File& outDir, const FailFn& fail)
 {
@@ -2569,6 +2695,7 @@ int main (int argc, char** argv)
     if (auto d = juce::SystemStats::getEnvironmentVariable ("HITGEN_DEMOS", {}); d.isNotEmpty()) { renderDemos (juce::File (d), juce::StringArray::fromTokens (juce::SystemStats::getEnvironmentVariable ("HITGEN_DEMO_STYLES", "techhouse,trap,dubstep,deephouse,garrix,armin"), ",", "")); return 0; }
     if (juce::SystemStats::getEnvironmentVariable ("HITGEN_UI", {}).isNotEmpty()) { testUiOverlaps (fail); std::cout << (failures == 0 ? "ALL PASSED\n" : "FAILURES\n"); return failures == 0 ? 0 : 1; }
     if (juce::SystemStats::getEnvironmentVariable ("HITGEN_LEVELS", {}).isNotEmpty()) { printPartLevels(); return 0; }
+    if (juce::SystemStats::getEnvironmentVariable ("HITGEN_ARRANGE", {}).isNotEmpty()) { testArrange (outDir, fail); std::cout << (failures == 0 ? "ALL PASSED\n" : "FAILURES\n"); return failures == 0 ? 0 : 1; }
     if (juce::SystemStats::getEnvironmentVariable ("HITGEN_PROMPT", {}).isNotEmpty()) { testPrompt (outDir, fail); std::cout << (failures == 0 ? "ALL PASSED\n" : "FAILURES\n"); return failures == 0 ? 0 : 1; }
     if (juce::SystemStats::getEnvironmentVariable ("HITGEN_SYNTHX", {}).isNotEmpty()) { testSynthX (fail); std::cout << (failures == 0 ? "ALL PASSED\n" : "FAILURES\n"); return failures == 0 ? 0 : 1; }
     if (juce::SystemStats::getEnvironmentVariable ("HITGEN_CHOIR", {}).isNotEmpty()) { testChoir (outDir, fail, true); std::cout << (failures == 0 ? "ALL PASSED\n" : "FAILURES\n"); return failures == 0 ? 0 : 1; }
@@ -2829,6 +2956,7 @@ int main (int argc, char** argv)
     testChoir (outDir, fail, false);
     testSynthX (fail);
     testPrompt (outDir, fail);
+    testArrange (outDir, fail);
     testMultiOut (fail);
     testReference (outDir, fail); testSampler (fail); testLibrary (fail); testMidiLearn (outDir, fail);
     testLoudness (outDir, fail, quick); testDrumMachine (outDir, fail); testGuideAndAssistant (outDir, fail);

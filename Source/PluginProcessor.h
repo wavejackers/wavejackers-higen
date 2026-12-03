@@ -11,6 +11,7 @@
 #include "LoopForge.h"
 #include "Choir.h"
 #include "ClipPlayer.h"
+#include "ArrangePlan.h"
 #include "MidiLearn.h"
 #include "SampleLib.h"
 #include "CoProducer.h"
@@ -131,7 +132,7 @@ public:
     juce::StringArray missingSamples;                          // proje yüklenirken bulunamayan örnekler (arayüz bildirir)
 
     // ---- proje iskeleti (Proje sekmesi): yapı, hedef süre, bölüm başına MIDI ve sample önerileri
-    struct SkelState { juce::StringArray kinds; std::vector<int> bars; int durSec = 360; int structIdx = 0; bool custom = false; bool active = false; };
+    struct SkelState { juce::StringArray kinds; std::vector<int> bars; int durSec = 360; int structIdx = 0; bool custom = false; bool active = false; hg::ArrPlan plan; };
     SkelState skel;
     static constexpr int kNumSkStructs = 5;                    // 0..3 hazır yapılar (web: HG.SK_STRUCT), 4 = stilin kendi yapısı
     static const int kSkDurations[8];                          // 0 = stil uzunluğu, sonra 4:00..10:00
@@ -140,8 +141,14 @@ public:
     void skSetDuration (int sec);
     void skSetKinds (const juce::StringArray& kinds, bool keepBars = false);   // bölüm ekle/sil/taşı/tür değiştir
     void skSetBars (int section, int bars);                    // elle uzunluk: "özel" süre
-    hg::Skeleton skeletonNow() const;                          // güncel fikir + iskelet ayarları (ileti iş parçacığı)
-    hg::Skeleton skeletonFor (const hg::Result& loop) const;
+    hg::Skeleton skeletonNow (hg::Coverage* autoCov = nullptr) const;                          // güncel fikir + iskelet ayarları (ileti iş parçacığı)
+    hg::Skeleton skeletonFor (const hg::Result& loop, hg::Coverage* autoCov = nullptr) const;   // autoCov: plan uygulanmadan önceki (Oto) yoğunluk
+    void skSetLayer (int section, int layer, int state);       // hg::ArrState
+    void skPlanChanged();                                      // plan/iskelet değişti: aranjman çalıyorsa yeniden yükle
+    // ---- aranjmanı eklenti içinde çalma (Proje sekmesi)
+    void setArrangementPlay (bool on, int fromBar = 0);
+    bool arrangementPlaying() const noexcept { return arrPlay.load(); }
+    double arrangementBar() const noexcept { return playPpq.load() / 4.0; }
     hg::Result fullSong() const;                               // iskelet etkinse onun aranjmanı (ipucu işaretçileriyle), değilse stilin
     std::vector<std::pair<hg::SkCue, juce::File>> skPicks (const hg::Skeleton& sk) const;   // ipucu başına önerilen sample (boş = HitGen sesi)
     juce::MemoryBlock sectionMidi (int section) const;
@@ -173,6 +180,14 @@ public:
     static juce::File sampleFoldersFile();
 
     std::atomic<bool> previewPlaying { false };
+    std::atomic<bool> arrPlay { false };
+    std::atomic<double> seekPpq { -1 };       // ön dinleme başlangıcı (ses iş parçacığı alır)
+    // ---- ses kaynağı modları: her kaynak ayrı Açık/Kapalı; Solo yalnızca o kaynağı duyurur (diğerlerinin modu değişmez)
+    enum Source { srcPattern, srcLoop, srcChoir, srcSampler, srcPreview, kNumSources };
+    bool sourceOn (int s) const;
+    void setSourceOn (int s, bool on);
+    std::atomic<int> soloSource { -1 };
+    bool sourceAudible (int s) const { return sourceOn (s) && (soloSource.load() < 0 || soloSource.load() == s); }
     std::atomic<double> playPpq { 0 }, hostBpm { 0 };
     std::atomic<bool> hostPlaying { false };
     hg::Engine engine;
@@ -199,6 +214,7 @@ private:
     juce::MidiBuffer kbBuf;
     hg::GenParams currentParams() const;
     void pushPattern (const hg::Result& r);
+    void pushLive();                   // aranjman çalıyorsa tam parça, değilse döngü
 
     std::array<juce::String, 4> sounds;
     std::array<bool, 4> manual {};
@@ -255,7 +271,7 @@ private:
     std::array<juce::String, hg::kNumPads> drumSamples;      // arayüz ve durum yükleme (sunucu başka iş parçacığından çağırabilir); ses iş parçacığı dokunmaz
     juce::CriticalSection drumLock;
     std::atomic<float>* pLoud = nullptr, *pCreative = nullptr;
-    std::atomic<float>* pQuality = nullptr, *pThick = nullptr, *pPump = nullptr, *pMaster = nullptr, *pBpm = nullptr, *pPattern = nullptr, *pMidiOut = nullptr, *pKeysTo = nullptr;
+    std::atomic<float>* pQuality = nullptr, *pThick = nullptr, *pPump = nullptr, *pMaster = nullptr, *pBpm = nullptr, *pPattern = nullptr, *pPvOn = nullptr, *pMidiOut = nullptr, *pKeysTo = nullptr;
     int coRole = -1, coBars = 8; std::vector<hg::NoteEv> coNotes; juce::String coName;
     // iskelet arka plan işleri
     juce::StringArray folders; bool libRequested = false;

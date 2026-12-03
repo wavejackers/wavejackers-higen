@@ -36,16 +36,28 @@ public:
     juce::Component* skeletonView() const;
     std::unique_ptr<juce::Component> makePanel (bool autoProducer);   // testler: paneli kutusuz oluştur
     void openPanel (bool autoProducer);
+    // ---- aranje: bölüm × enstrüman tablosu, temiz miks, geçişler, eklenti içinde çalma
+    void setMixView (bool mix);
+    bool mixView() const noexcept { return showMix; }
+    void cycleCell (int section, int layer);             // Oto -> Açık -> Kapalı -> Oto
+    void setCell (int section, int layer, int state);
+    void playArrangement (bool on, int fromSection = -1);
+    void setClean (bool on); void setTransitions (bool on);
+    void resetLayers();
+    juce::Component* gridView() const;
+    juce::String cellText (int section, int layer) const;  // erişilebilir ad: "Drop 1, Bas: Açık"
 
 private:
     struct Model;      // iki liste modeli (şablonlar, projelerim)
     struct CueModel;   // iskelet bölümleri ve ipuçları
     struct SkView;     // bölüm şeridi
+    struct ArrGrid;    // bölüm × enstrüman tablosu
     struct Row { bool section = false; int sec = 0; hg::SkCue cue; juce::File file; bool hasAudio = false; };
     HitGenProcessor& proc; hgui::LookAndFeel& lnf; const hg::Data& data;
     juce::String lang = "en"; bool rtl = false; int shownRev = -1, pendingDelete = -1;
     juce::Label help, status, skHint, libInfo, exportInfo;
     juce::TextEditor nameEd;
+    juce::TextButton viewCuesBtn, viewMixBtn, playArrBtn, cleanBtn, transBtn, resetLayBtn;
     juce::TextButton startBtn, saveBtn, openBtn, deleteBtn, genBtn, addSecBtn, libBtn, drumsBtn, exportBtn, autoBtn, coBtn, openFlBtn;
     juce::ComboBox structBox, lenBox;
     juce::ListBox tmplList, mineList, cueList;
@@ -53,12 +65,17 @@ private:
     std::unique_ptr<Model> tmplModel, mineModel;
     std::unique_ptr<CueModel> cueModel;
     std::unique_ptr<SkView> skView;
+    std::unique_ptr<ArrGrid> grid; bool showMix = true; hg::Coverage cov;
     std::unique_ptr<juce::FileChooser> chooser;
     hg::Skeleton sk; std::vector<Row> rows;
     const void* shownRes = nullptr; int shownBpm = -1, shownLib = -1, selSec = -1;
     juce::File lastExport, lastFlp;
 
     juce::String T (const juce::String& k) const { return data.tr (lang, k); }
+    juce::String L2 (const char* tr, const char* en) const { return lang == "tr" ? juce::String::fromUTF8 (tr) : juce::String::fromUTF8 (en); }
+    juce::String layerName (int layer) const;
+    void syncArrButtons();
+    void planChanged();
     void startTemplate (int style);
     void save();
     void openRow (int row);

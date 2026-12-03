@@ -10,6 +10,7 @@
 #include "ProjectPage.h"
 #include "ReferencePage.h"
 #include "DrumPage.h"
+#include "ModesPanel.h"
 #include "Assistant.h"
 
 class HitGenEditor : public juce::AudioProcessorEditor, public juce::FileDragAndDropTarget, private juce::Timer
@@ -39,6 +40,8 @@ public:
     ChoirPage& choirs() { return *choirPage; }
     ReferencePage& reference() { return *refPage; }
     DrumPage& drums() { return *drumPage; }
+    ModesPanel& modesPanel() { return *modes; }
+    void openModes (bool on) { showModes (on); }
     hgui::GuideOverlay& guideOverlay() { return guide; }
     hgui::AssistantBubble& assistantBubble() { return bubble; }
     void startGuide();
@@ -76,7 +79,8 @@ private:
     juce::TooltipWindow tooltips { this, 600 };
 
     juce::Label tagline, status, disclaimer, varLabel, soundLabel, hostLabel;
-    juce::TextButton playBtn, newBtn;
+    juce::TextButton playBtn, newBtn, modesBtn;
+    std::unique_ptr<ModesPanel> modes; void showModes (bool on);
     juce::Slider seed; juce::Label seedLabel;
     juce::ComboBox langBox, qualityBox, sizeBox, keyBox, scaleBox, barsBox, keysToBox;
     juce::Label langLabel, qualityLabel, sizeLabel, keyLabel, scaleLabel, barsLabel, keysToLabel;

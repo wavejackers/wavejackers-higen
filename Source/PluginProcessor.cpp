@@ -106,6 +106,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout HitGenProcessor::createLayou
     }
     // Koro: çalma ve makrolar (DAW otomasyonu için)
     L.add (std::make_unique<AudioParameterBool> (ParameterID { "ch_play", 5 }, "Choir play", false));
+    L.add (std::make_unique<AudioParameterBool> (ParameterID { "pv_on", 6 }, "Preview sounds", true));
     {
         const std::pair<const char*, float> fl[] = { { "level", 70 }, { "space", 60 }, { "detune", 35 }, { "air", 40 }, { "vibrato", 30 }, { "attack", 40 } };
         for (auto& [id, def] : fl)
@@ -146,7 +147,7 @@ HitGenProcessor::HitGenProcessor()
         for (int k = 0; k < kDmCtl; ++k) dmPtr[(size_t) pad][(size_t) k] = apvts.getRawParameterValue (dmParamId (pad, k));
     pLoud = p ("loudness"); pCreative = p ("drumCreative");
     for (int pt = 0; pt < 3; ++pt) { const juce::String b = juce::String ("xs_") + hg::spPartCode (pt) + "_"; for (int k = 0; k < 4; ++k) xsMac[(size_t) pt][(size_t) k] = p ((b + "k" + juce::String (k + 1)).toRawUTF8()); xsMac[(size_t) pt][4] = p ((b + "mx").toRawUTF8()); xsMac[(size_t) pt][5] = p ((b + "my").toRawUTF8()); }
-    pQuality = p ("quality"); pThick = p ("thick"); pPump = p ("pump"); pMaster = p ("master"); pBpm = p ("bpm"); pPattern = p ("pattern"); pMidiOut = p ("midiOut"); pKeysTo = p ("keysTo");
+    pQuality = p ("quality"); pThick = p ("thick"); pPump = p ("pump"); pMaster = p ("master"); pBpm = p ("bpm"); pPattern = p ("pattern"); pPvOn = p ("pv_on"); pMidiOut = p ("midiOut"); pKeysTo = p ("keysTo");
     auto ul = juce::SystemStats::getUserLanguage().substring (0, 2).toLowerCase();
     lang = data.langCodes.contains (ul) ? ul : "en";
     const auto& S = data.style (0);
@@ -467,8 +468,8 @@ void HitGenProcessor::regenerateNow()
         }
         savedEdit.reset();
     }
-    pushPattern (*r);
     current = r;
+    pushLive();
     if (onResultChanged) onResultChanged();
 }
 
@@ -609,6 +610,56 @@ void HitGenProcessor::pushPattern (const hg::Result& r)
         }
     std::stable_sort (pat->ev.begin(), pat->ev.end(), [] (const SeqEvent& a, const SeqEvent& b) { return a.ppq < b.ppq; });
     delete pendingPattern.exchange (pat);
+}
+
+void HitGenProcessor::pushLive()
+{
+    auto r = current; if (r == nullptr) return;
+    if (arrPlay.load())
+    {
+        auto song = fullSong();
+        if (song.bars > 0) { pushPattern (song); return; }
+    }
+    pushPattern (*r);
+}
+
+void HitGenProcessor::setArrangementPlay (bool on, int fromBar)
+{
+    arrPlay.store (on);
+    pushLive();
+    if (on)
+    {
+        seekPpq.store (juce::jmax (0, fromBar) * 4.0);
+        previewPlaying.store (true);
+    }
+    else seekPpq.store (0.0);
+}
+
+bool HitGenProcessor::sourceOn (int s) const
+{
+    switch (s)
+    {
+        case srcPattern: return p ("pattern")->load() > .5f;
+        case srcLoop: return p ("lf_play")->load() > .5f;
+        case srcChoir: return p ("ch_play")->load() > .5f;
+        case srcSampler: return ref.sampler.enabled.load();
+        case srcPreview: return p ("pv_on")->load() > .5f;
+        default: return false;
+    }
+}
+
+void HitGenProcessor::setSourceOn (int s, bool on)
+{
+    auto set = [this, on] (const char* id) { if (auto* pr = apvts.getParameter (id)) { pr->beginChangeGesture(); pr->setValueNotifyingHost (on ? 1.0f : 0.0f); pr->endChangeGesture(); } };
+    switch (s)
+    {
+        case srcPattern: set ("pattern"); break;
+        case srcLoop: set ("lf_play"); loop.setPlaying (on); break;
+        case srcChoir: set ("ch_play"); choir.setPlaying (on); break;
+        case srcSampler: ref.sampler.enabled = on; if (! on) keyboardState.allNotesOff (1); break;
+        case srcPreview: set ("pv_on"); if (! on) { clip.stop(); ref.playing.store (false); } break;
+        default: break;
+    }
 }
 
 void HitGenProcessor::syncLoopParams()
@@ -766,8 +817,10 @@ void HitGenProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Midi
     engine.bpm = (float) bpm;
     const bool preview = previewPlaying.load() && ! hostPlay;
     if (hostPlay || preview) statPlaySec.store (statPlaySec.load (std::memory_order_relaxed) + n / getSampleRate(), std::memory_order_relaxed);
+    if (const double sk = seekPpq.exchange (-1.0); sk >= 0) previewPos = sk;
     if (preview) ppq = previewPos;
-    const bool run = pPattern->load() > .5f && (hostPlay || preview) && livePattern != nullptr;
+    const int solo = soloSource.load();
+    const bool run = pPattern->load() > .5f && (solo < 0 || solo == srcPattern) && (hostPlay || preview) && livePattern != nullptr;
     const bool mOut = pMidiOut->load() > .5f;
     const int keysSel = (int) pKeysTo->load(), aud = auditionPart.load();
     const int keysTrack = aud == 3 ? hg::kDrums : aud >= 0 ? trackOfPart (aud) : keysSel == 0 ? hg::kChords : keysSel == 1 ? hg::kBass : hg::kMelody;   // 3: davul makinesi açık
@@ -865,6 +918,7 @@ void HitGenProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Midi
         else if (e.kind == 2) { if (sampOn && e.track != hg::kDrums) ref.samplerNoteOff (e.note); else engine.noteOff (e.track, e.note, 0); }   // -1: arpej tarafından tüketildi
     }
     if (pos < n) engine.render (buffer, pos, n - pos);
+    if (solo >= 0 && solo != srcPattern) buffer.clear();      // başka bir kaynak solo: desen ve klavye duyulmaz
     for (int t = 0; t < 4; ++t)   // ek çıkışlar: master düzeyi ve -1 dBFS yumuşak sınır (ana çıkışın limiter'ı bunlara uygulanmaz)
         if (engine.auxL[t] != nullptr && engine.auxR[t] != nullptr)
             for (auto* x : { engine.auxL[t], engine.auxR[t] })
@@ -873,10 +927,11 @@ void HitGenProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Midi
                     const float y = x[i] * engine.master * .7f, ay = std::abs (y);
                     x[i] = ay <= .7f ? y : std::copysign (.7f + .191f * std::tanh ((ay - .7f) / .191f), y);
                 }
-    if (sampOn || wasSamp) ref.renderSampler (buffer, getSampleRate());
+    if ((sampOn || wasSamp) && (solo < 0 || solo == srcSampler)) ref.renderSampler (buffer, getSampleRate());
     if (wasSamp && ! sampOn) ref.samplerAllOff();
     wasSamp = sampOn;
-    ref.render (buffer, getSampleRate());      // referans sesin orijinali (yalnızca kullanıcı çal dediğinde)
+    const bool pvOn = pPvOn->load() > .5f && (solo < 0 || solo == srcPreview);
+    if (pvOn) ref.render (buffer, getSampleRate());      // referans sesin orijinali (yalnızca kullanıcı çal dediğinde)
     intro.process (buffer, getSampleRate(), hostPlay || isNonRealtime());   // açılış sesi: taşıma ya da dışa aktarım başlarsa 20 ms içinde susar
     for (int i = 0; i < numOffs;)
     {
@@ -888,9 +943,9 @@ void HitGenProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Midi
         else ++i;
     }
     loop.capture (fromIn ? capIn : buffer, n);                  // son 30 sn: DAW girişi ya da HitGen çıkışı (döngünün kendisi hariç)
-    loop.process (buffer, n, hostPlay || preview, ppq, bpm);
-    choir.process (buffer, n, hostPlay || preview, ppq, bpm);
-    clip.process (buffer, n);
+    if (solo < 0 || solo == srcLoop) loop.process (buffer, n, hostPlay || preview, ppq, bpm);
+    if (solo < 0 || solo == srcChoir) choir.process (buffer, n, hostPlay || preview, ppq, bpm);
+    if (pvOn) clip.process (buffer, n);
     sampleClock += n; wasRunning = run;
 }
 
@@ -951,6 +1006,8 @@ juce::ValueTree HitGenProcessor::stateTree()
         juce::StringArray b; for (int x : skel.bars) b.add (juce::String (x));
         o->setProperty ("bars", b.joinIntoString (",")); o->setProperty ("dur", skel.durSec); o->setProperty ("struct", skel.structIdx);
         o->setProperty ("custom", skel.custom); o->setProperty ("active", skel.active);
+        juce::String lay; for (auto& row : skel.plan.lay) { for (auto x : row) lay << juce::String ((int) x); lay << ","; }
+        o->setProperty ("lay", lay); o->setProperty ("clean", skel.plan.clean); o->setProperty ("trans", skel.plan.trans);
         extra.setProperty ("skeleton", juce::JSON::toString (juce::var (o), true), nullptr);
     }
     if (coRole >= 0)
@@ -1062,6 +1119,15 @@ void HitGenProcessor::restoreFromTree (const juce::ValueTree& source, bool inclu
                 skel.bars.clear(); for (auto& x : b) skel.bars.push_back (juce::jlimit (8, 256, x.getIntValue() / 8 * 8));
                 skel.durSec = juce::jlimit (0, 1200, (int) v["dur"]); skel.structIdx = juce::jlimit (0, kNumSkStructs - 1, (int) v["struct"]);
                 skel.custom = (bool) v["custom"] && (int) skel.bars.size() == skel.kinds.size(); skel.active = (bool) v["active"];
+                juce::StringArray rows; rows.addTokens (v["lay"].toString(), ",", "");
+                for (int i = 0; i < rows.size() && i < 24; ++i)
+                {
+                    std::array<int8_t, hg::kNumLayers> row {};
+                    for (int L = 0; L < hg::kNumLayers && L < rows[i].length(); ++L) row[(size_t) L] = (int8_t) juce::jlimit (0, 2, rows[i][L] - '0');
+                    if (rows[i].isNotEmpty()) skel.plan.lay.push_back (row);
+                }
+                if (v.hasProperty ("clean")) skel.plan.clean = (bool) v["clean"];
+                if (v.hasProperty ("trans")) skel.plan.trans = (bool) v["trans"];
             }
         }
         {
@@ -1234,8 +1300,8 @@ void HitGenProcessor::applyEditedResult (std::shared_ptr<hg::Result> r)
         for (auto& n : tr) { n.s = juce::jlimit (0.0, r->bars * 16.0 - 0.25, n.s); n.l = juce::jlimit (0.25, r->bars * 16.0 - n.s, n.l); n.n = juce::jlimit (0, 127, n.n); n.v = juce::jlimit (1, 127, n.v); }
         std::stable_sort (tr.begin(), tr.end(), [] (const hg::NoteEv& a, const hg::NoteEv& b) { return a.s < b.s; });
     }
-    pushPattern (*r);
     current = r; editActive = true; editKey = paramsKey();
+    pushLive();
     if (onResultChanged) onResultChanged();
 }
 
@@ -1346,6 +1412,7 @@ juce::StringArray HitGenProcessor::skStructKinds (int idx) const
 
 void HitGenProcessor::skSetStructure (int idx)
 {
+    skel.plan.lay.clear();
     skel.structIdx = juce::jlimit (0, kNumSkStructs - 1, idx);
     skel.kinds = skStructKinds (skel.structIdx); skel.custom = false; skel.bars.clear();
 }
@@ -1386,22 +1453,35 @@ static hg::Skeleton skeletonOf (const hg::Data& data, const HitGenProcessor::Ske
     return hg::skeleton (data, res, kinds, 0, &bars);
 }
 
-hg::Skeleton HitGenProcessor::skeletonFor (const hg::Result& res) const
+hg::Skeleton HitGenProcessor::skeletonFor (const hg::Result& res, hg::Coverage* autoCov) const
 {
     auto kinds = skel.kinds.isEmpty() ? skStructKinds (skel.structIdx) : skel.kinds;
     auto sk = skeletonOf (data, skel, res, kinds);
+    if (autoCov != nullptr) *autoCov = hg::coverage (res, sk);
+    hg::applyPlan (res, sk, skel.plan);
     for (auto& c : sk.cues) sk.song.marks.push_back ({ "> " + c.type, c.bar, c.len });   // DAW'da ipucu işaretçileri
     return sk;
 }
 
-hg::Skeleton HitGenProcessor::skeletonNow() const
+hg::Skeleton HitGenProcessor::skeletonNow (hg::Coverage* autoCov) const
 {
     auto r = current;
     if (r == nullptr) return {};
     hg::Result res = *r;
     const double hb = hostBpm.load(); res.P.bpm = hb > 0 ? (int) std::lround (hb) : (int) p ("bpm")->load();
-    return skeletonFor (res);
+    return skeletonFor (res, autoCov);
 }
+
+void HitGenProcessor::skSetLayer (int section, int layer, int state)
+{
+    if (section < 0 || section >= 24 || layer < 0 || layer >= hg::kNumLayers) return;
+    auto& lay = skel.plan.lay;
+    if ((int) lay.size() <= section) lay.resize ((size_t) section + 1, {});
+    lay[(size_t) section][(size_t) layer] = (int8_t) juce::jlimit (0, 2, state);
+    skPlanChanged();
+}
+
+void HitGenProcessor::skPlanChanged() { if (arrPlay.load()) pushLive(); }
 
 hg::Result HitGenProcessor::fullSong() const
 {
