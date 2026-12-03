@@ -1123,7 +1123,7 @@ void HitGenProcessor::restoreFromTree (const juce::ValueTree& source, bool inclu
                 for (int i = 0; i < rows.size() && i < 24; ++i)
                 {
                     std::array<int8_t, hg::kNumLayers> row {};
-                    for (int L = 0; L < hg::kNumLayers && L < rows[i].length(); ++L) row[(size_t) L] = (int8_t) juce::jlimit (0, 2, rows[i][L] - '0');
+                    for (int L = 0; L < hg::kNumLayers && L < rows[i].length(); ++L) row[(size_t) L] = (int8_t) juce::jlimit (0, 2, (int) rows[i][L] - (int) '0');
                     if (rows[i].isNotEmpty()) skel.plan.lay.push_back (row);
                 }
                 if (v.hasProperty ("clean")) skel.plan.clean = (bool) v["clean"];
